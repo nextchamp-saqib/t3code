@@ -32,6 +32,7 @@ import {
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
+  resolveDesktopProductName,
   StagePackageMutationOutsideStageError,
   stageWindowsServerDist,
   stageWslRuntimeArchive,
@@ -1248,4 +1249,13 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       }),
     ),
   );
+});
+
+it("brands nightly builds with build metadata as Nightly", () => {
+  assert.equal(resolveDesktopProductName("0.1.3-nightly.20261026.3710"), "T3 Code (Nightly)");
+  assert.equal(
+    resolveDesktopProductName("0.1.3-nightly.20261026.3710+mine.7e8dbb9f2c"),
+    "T3 Code (Nightly)",
+  );
+  assert.notEqual(resolveDesktopProductName("0.1.3+mine.7e8dbb9f2c"), "T3 Code (Nightly)");
 });
