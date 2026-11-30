@@ -4859,11 +4859,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* closePendingLinkRequests({ command, events, threadId: command.threadId, now });
     }
 
-    // Archive and settle stop idle background work; serialized commands prevent starts racing detach.
+    // Settling keeps a session whose background work still runs; its idle timer pins it as usual.
+    const settleKeptSessionIds = new Set<string>();
+    if (command.type === "thread.settle" && (providerContext?.providerSessions.length ?? 0) > 0) {
+      const { providerThreads } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["providerThreads"])
+        .pipe(mapDispatchError(command));
+      for (const session of providerContext!.providerSessions) {
+        if (yield* sessionHasBackgroundWork(session, providerThreads)) {
+          settleKeptSessionIds.add(session.id);
+        }
+      }
+    }
+    // Archive stops idle background work; serialized commands prevent starts racing detach.
     // Settlement rejects active or blocked runs.
     const detachSessionIds = new Set(
       command.type === "thread.archive" || command.type === "thread.settle"
-        ? (providerContext?.providerSessions ?? []).map((session) => session.id)
+        ? (providerContext?.providerSessions ?? [])
+            .filter((session) => !settleKeptSessionIds.has(session.id))
+            .map((session) => session.id)
         : command.type === "thread.metadata.update" &&
             command.worktreePath !== undefined &&
             command.worktreePath !== thread.worktreePath
