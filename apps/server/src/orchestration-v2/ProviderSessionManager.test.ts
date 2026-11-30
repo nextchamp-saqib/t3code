@@ -37,6 +37,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -492,6 +493,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+    readonly describePendingBackgroundWork?: Effect.Effect<ReadonlyArray<string>>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
@@ -608,6 +610,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.hasPendingBackgroundWork === undefined
             ? {}
             : { hasPendingBackgroundWork: options.hasPendingBackgroundWork }),
+          ...(options.describePendingBackgroundWork === undefined
+            ? {}
+            : { describePendingBackgroundWork: options.describePendingBackgroundWork }),
           ...(options.hasPendingBackgroundWorkForThread === undefined
             ? {}
             : {
@@ -684,6 +689,7 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
   };
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  readonly describePendingBackgroundWork?: Effect.Effect<ReadonlyArray<string>>;
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
@@ -731,6 +737,9 @@ function layerTest(input: {
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
         : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
+      ...(input.describePendingBackgroundWork === undefined
+        ? {}
+        : { describePendingBackgroundWork: input.describePendingBackgroundWork }),
       ...(input.hasPendingBackgroundWorkForThread === undefined
         ? {}
         : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
@@ -1796,6 +1805,60 @@ it.effect("ProviderSessionManagerV2 resumes a thread natively again after its st
               detail: "query ended before the turn could start",
             }),
           ),
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 logs what pins an idle session", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const pinLogs: Array<ReadonlyArray<unknown>> = [];
+    const captureLogs = Logger.make(({ message }) => {
+      const parts = Array.isArray(message) ? message : [message];
+      if (String(parts[0]).includes("idle-release-")) pinLogs.push(parts);
+    });
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threadId = ThreadId.make("thread-provider-session-manager-pin-logs");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+        ],
+      });
+      yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+
+      // Checks at 2 and 4 minutes defer; at 6 the 3-minute pin cap has passed.
+      yield* TestClock.adjust("5 minutes");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      yield* TestClock.adjust("1 minute");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+      assert.deepEqual(
+        pinLogs.map(([tag, fields]) => [
+          String(tag).replace("orchestration-v2.driver-session.", ""),
+          (fields as { readonly pinnedBy: ReadonlyArray<string> }).pinnedBy,
+        ]),
+        [
+          ["idle-release-deferred", ["wakeup", "task"]],
+          ["idle-release-deferred", ["wakeup", "task"]],
+          ["idle-release-pin-expired", ["wakeup", "task"]],
+        ],
+      );
+    }).pipe(
+      Effect.provideService(Logger.CurrentLoggers, new Set([captureLogs])),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 2 * 60_000,
+          maxIdlePinMs: 3 * 60_000,
+          hasPendingBackgroundWork: Effect.succeed(false),
+          describePendingBackgroundWork: Effect.succeed(["wakeup", "task"]),
         }),
       ),
     );

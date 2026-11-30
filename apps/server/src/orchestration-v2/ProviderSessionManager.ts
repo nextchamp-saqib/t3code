@@ -1768,13 +1768,24 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
-          const hasPendingWork =
-            (probedRuntime.hasPendingBackgroundWork === undefined
-              ? false
-              : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
-                )) ||
-            // Closing now would skip the archive of a child whose parent has not taken its result.
+          // A describer replaces the boolean probe, so a pinned session's logs say what pins it.
+          const describedWork =
+            probedRuntime.describePendingBackgroundWork === undefined
+              ? undefined
+              : yield* probedRuntime.describePendingBackgroundWork.pipe(
+                  Effect.catchCause(() => Effect.succeed([])),
+                );
+          const runtimeHasWork =
+            describedWork !== undefined
+              ? describedWork.length > 0
+              : probedRuntime.hasPendingBackgroundWork === undefined
+                ? false
+                : yield* probedRuntime.hasPendingBackgroundWork.pipe(
+                    Effect.catchCause(() => Effect.succeed(false)),
+                  );
+          // Closing now would skip the archive of a child whose parent has not taken its result.
+          const awaitingDelivery =
+            !runtimeHasWork &&
             Option.isSome(
               yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
                 delegatedChildArchive(threadId).pipe(
@@ -1782,6 +1793,8 @@ export const layerWithOptions = (
                 ),
               ),
             );
+          const hasPendingWork = runtimeHasWork || awaitingDelivery;
+          const pinnedBy = awaitingDelivery ? ["awaiting_delivery"] : describedWork;
           if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
@@ -1806,6 +1819,7 @@ export const layerWithOptions = (
               yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
                 providerSessionId: input.providerSessionId,
                 pinnedForMs: now - pinnedSinceMs,
+                ...(pinnedBy === undefined ? {} : { pinnedBy }),
               });
               // Recheck on this fiber; scheduleIdleReleaseInternal would interrupt it and self-deadlock.
               yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
@@ -1814,6 +1828,7 @@ export const layerWithOptions = (
             yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
               providerSessionId: input.providerSessionId,
               pinnedForMs: now - pinnedSinceMs,
+              ...(pinnedBy === undefined ? {} : { pinnedBy }),
             });
           }
           // Closing skips the threads' own idle unloads, so archive delivered children first.
