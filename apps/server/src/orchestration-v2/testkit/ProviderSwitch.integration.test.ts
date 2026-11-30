@@ -122,6 +122,7 @@ function makeTestAdapter(input: {
   readonly releaseFirstTurn?: Deferred.Deferred<void>;
   readonly backgroundWork?: Ref.Ref<boolean>;
   readonly closedSessions?: Ref.Ref<ReadonlyArray<string>>;
+  readonly sessionClosed?: Deferred.Deferred<void>;
 }): ProviderAdapter.ProviderAdapterV2["Service"] {
   return {
     instanceId: input.instanceId,
@@ -131,6 +132,11 @@ function makeTestAdapter(input: {
     openSession: (sessionInput) =>
       Effect.gen(function* () {
         const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        // Finalizers run last-added first, so this fires after closedSessions records the close.
+        if (input.sessionClosed !== undefined) {
+          const sessionClosed = input.sessionClosed;
+          yield* Effect.addFinalizer(() => Deferred.succeed(sessionClosed, undefined));
+        }
         if (input.closedSessions !== undefined) {
           const closedSessions = input.closedSessions;
           yield* Effect.addFinalizer(() =>
@@ -2785,6 +2791,110 @@ describe("orchestration v2 provider switching", () => {
         );
       }),
     ),
+  );
+
+  it.live.each([
+    { command: "thread.archive", background: false, released: true },
+    { command: "thread.archive", background: true, released: true },
+    { command: "thread.settle", background: false, released: true },
+    { command: "thread.settle", background: true, released: false },
+  ] as const)(
+    "$command with background work $background releases the session: $released",
+    ({ command, background, released }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const name = `finish-releases-${command}-${background}`;
+          const cwd = yield* checkpointWorkspace(name);
+          const backgroundWork = yield* Ref.make(false);
+          const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
+          const sessionClosed = yield* Deferred.make<void>();
+          const threadId = ThreadId.make(`thread:${name}`);
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`command:${name}:create`),
+              threadId,
+              projectId: ProjectId.make(`project:${name}`),
+              title: "Finished thread",
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`command:${name}:message`),
+              threadId,
+              messageId: MessageId.make(`message:${name}`),
+              text: "Prompt 1",
+              attachments: [],
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* worker.drain();
+            const idle = yield* waitForIdle(threadId);
+            assert.equal(idle.providerSessions[0]?.status, "ready");
+            yield* Ref.set(backgroundWork, background);
+
+            const sessionId = idle.providerSessions[0]!.id;
+            yield* orchestrator.dispatch({
+              type: command,
+              commandId: CommandId.make(`command:${name}:finish`),
+              threadId,
+            });
+            yield* worker.drain();
+            if (released) {
+              // The harness daemon may run the detach after drain returns.
+              yield* Deferred.await(sessionClosed);
+              assert.deepEqual(yield* Ref.get(closedSessions), [sessionId]);
+            } else {
+              const settled = yield* orchestrator.getThreadProjection(threadId);
+              assert.deepEqual(
+                settled.providerSessions.map((session) => [session.id, session.status]),
+                [[sessionId, "ready"]],
+              );
+              assert.deepEqual(yield* Ref.get(closedSessions), []);
+            }
+          }).pipe(
+            Effect.provide(
+              ProviderReplayHarness.layerWithRegistry(
+                {
+                  name,
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: {
+                      type: "readOnly",
+                      access: { type: "fullAccess" },
+                      networkAccess: false,
+                    },
+                  },
+                },
+                ProviderAdapterRegistry.layerFromAdapters([
+                  makeTestAdapter({
+                    instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+                    driver: CLAUDE_DRIVER,
+                    capabilities: ClaudeProviderCapabilitiesV2,
+                    modelSelection: CLAUDE_MODEL_SELECTION,
+                    responseByRunOrdinal: { 1: "Done" },
+                    capturedTurns: yield* Ref.make<ReadonlyArray<CapturedTurn>>([]),
+                    backgroundWork,
+                    closedSessions,
+                    sessionClosed,
+                  }),
+                ]),
+              ),
+            ),
+          );
+        }),
+      ),
   );
 
   it.live.each(["immediately", "behind a running turn"] as const)(

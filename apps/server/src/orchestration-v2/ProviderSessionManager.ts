@@ -465,8 +465,31 @@ export const layerWithOptions = (
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
       }) => `${input.providerSessionId}\u0000${input.threadId}`;
-      const idleTimeoutMs = Math.max(1, options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
-      const maxIdlePinMs = Math.max(0, options.maxIdlePinMs ?? DEFAULT_MAX_IDLE_PIN_MS);
+      // Read live, so a settings change applies from the next idle wait.
+      const settingsOrNull = Option.isNone(serverSettings)
+        ? Effect.succeed(null)
+        : serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => null));
+      const minutesToMs = (minutes: number | null | undefined) =>
+        minutes === null || minutes === undefined ? undefined : minutes * 60_000;
+      const idleTimeoutMs = Effect.map(settingsOrNull, (settings) =>
+        Math.max(
+          1,
+          options.idleTimeoutMs ??
+            minutesToMs(settings?.providerSessionIdleTimeoutMinutes) ??
+            DEFAULT_IDLE_TIMEOUT_MS,
+        ),
+      );
+      const maxIdlePinMs = Effect.map(settingsOrNull, (settings) =>
+        Math.max(
+          0,
+          options.maxIdlePinMs ??
+            minutesToMs(settings?.providerSessionMaxIdlePinMinutes) ??
+            DEFAULT_MAX_IDLE_PIN_MS,
+        ),
+      );
+      const sleepIdleTimeout = Effect.flatMap(idleTimeoutMs, (ms) =>
+        Effect.sleep(Duration.millis(ms)),
+      );
       interface PreparedMcpCredential {
         readonly mcpCredentialId: string | undefined;
         readonly issued: boolean;
@@ -1215,16 +1238,25 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
-          const hasPendingWork =
-            probedRuntime.hasPendingBackgroundWork === undefined
-              ? false
-              : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
+          // A describer replaces the boolean probe, so a pinned session's logs say what pins it.
+          const pinnedBy =
+            probedRuntime.describePendingBackgroundWork === undefined
+              ? undefined
+              : yield* probedRuntime.describePendingBackgroundWork.pipe(
+                  Effect.catchCause(() => Effect.succeed([])),
                 );
+          const hasPendingWork =
+            pinnedBy !== undefined
+              ? pinnedBy.length > 0
+              : probedRuntime.hasPendingBackgroundWork === undefined
+                ? false
+                : yield* probedRuntime.hasPendingBackgroundWork.pipe(
+                    Effect.catchCause(() => Effect.succeed(false)),
+                  );
           if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
-            if (now - pinnedSinceMs < maxIdlePinMs) {
+            if (now - pinnedSinceMs < (yield* maxIdlePinMs)) {
               const shouldContinuePin = yield* Ref.modify(sessions, (latest) => {
                 const latestEntry = latest.get(key);
                 if (
@@ -1245,14 +1277,16 @@ export const layerWithOptions = (
               yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
                 providerSessionId: input.providerSessionId,
                 pinnedForMs: now - pinnedSinceMs,
+                ...(pinnedBy === undefined ? {} : { pinnedBy }),
               });
               // Recheck on this fiber; scheduleIdleReleaseInternal would interrupt it and self-deadlock.
-              yield* Effect.sleep(Duration.millis(idleTimeoutMs));
+              yield* sleepIdleTimeout;
               return yield* releaseIfStillIdle(input);
             }
             yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
               providerSessionId: input.providerSessionId,
               pinnedForMs: now - pinnedSinceMs,
+              ...(pinnedBy === undefined ? {} : { pinnedBy }),
             });
           }
           // Adapter probes yield; guard busyTurns and idleGeneration atomically when removing the entry.
@@ -1304,7 +1338,7 @@ export const layerWithOptions = (
 
         yield* cancelIdleFiber(entry.idleFiber);
         const generation = entry.idleGeneration + 1;
-        const idleFiber = yield* Effect.sleep(Duration.millis(idleTimeoutMs)).pipe(
+        const idleFiber = yield* sleepIdleTimeout.pipe(
           Effect.andThen(releaseIfStillIdle({ providerSessionId, generation })),
           Effect.forkIn(layerScope),
         );
@@ -1657,7 +1691,7 @@ export const layerWithOptions = (
           if (tracked === undefined) return;
           const [threadId, pending] = tracked;
           const generation = pending.generation + 1;
-          const fiber = yield* Effect.sleep(Duration.millis(idleTimeoutMs)).pipe(
+          const fiber = yield* sleepIdleTimeout.pipe(
             Effect.andThen(unloadIdleThread({ providerSessionId, threadId, generation })),
             Effect.forkIn(layerScope),
           );
@@ -1751,7 +1785,7 @@ export const layerWithOptions = (
           );
           // Wait outside the lock so the next attach is not blocked.
           if (outcome === "deferred") {
-            yield* Effect.sleep(Duration.millis(idleTimeoutMs));
+            yield* sleepIdleTimeout;
             return yield* unloadIdleThread(input);
           }
         },
