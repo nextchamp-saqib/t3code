@@ -1238,19 +1238,22 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
-          const hasPendingWork =
-            probedRuntime.hasPendingBackgroundWork === undefined
-              ? false
-              : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
+          // A describer replaces the boolean probe, so a pinned session's logs say what pins it.
+          const pinnedBy =
+            probedRuntime.describePendingBackgroundWork === undefined
+              ? undefined
+              : yield* probedRuntime.describePendingBackgroundWork.pipe(
+                  Effect.catchCause(() => Effect.succeed([])),
                 );
-          if (hasPendingWork) {
-            const pinnedBy =
-              probedRuntime.describePendingBackgroundWork === undefined
-                ? []
-                : yield* probedRuntime.describePendingBackgroundWork.pipe(
-                    Effect.catchCause(() => Effect.succeed([])),
+          const hasPendingWork =
+            pinnedBy !== undefined
+              ? pinnedBy.length > 0
+              : probedRuntime.hasPendingBackgroundWork === undefined
+                ? false
+                : yield* probedRuntime.hasPendingBackgroundWork.pipe(
+                    Effect.catchCause(() => Effect.succeed(false)),
                   );
+          if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
             if (now - pinnedSinceMs < (yield* maxIdlePinMs)) {
@@ -1274,7 +1277,7 @@ export const layerWithOptions = (
               yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
                 providerSessionId: input.providerSessionId,
                 pinnedForMs: now - pinnedSinceMs,
-                pinnedBy,
+                ...(pinnedBy === undefined ? {} : { pinnedBy }),
               });
               // Recheck on this fiber; scheduleIdleReleaseInternal would interrupt it and self-deadlock.
               yield* sleepIdleTimeout;
@@ -1283,7 +1286,7 @@ export const layerWithOptions = (
             yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
               providerSessionId: input.providerSessionId,
               pinnedForMs: now - pinnedSinceMs,
-              pinnedBy,
+              ...(pinnedBy === undefined ? {} : { pinnedBy }),
             });
           }
           // Adapter probes yield; guard busyTurns and idleGeneration atomically when removing the entry.

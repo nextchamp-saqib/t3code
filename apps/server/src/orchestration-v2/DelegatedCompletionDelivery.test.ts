@@ -48,6 +48,7 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -85,12 +86,42 @@ const layerCheckpointStoreTest = CheckpointStore.layer.pipe(
 );
 
 const driver = ProviderDriverKind.make("codex");
+const perThreadProcessCapabilities = {
+  ...CodexProviderCapabilitiesV2,
+  sessions: {
+    ...CodexProviderCapabilitiesV2.sessions,
+    supportsMultipleProviderThreadsPerSession: false,
+  },
+};
 const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-  openSession: () => Effect.die("sessions are not used by delegated completion tests"),
+  // Only a live child session that reports in-process background work, like a Claude wakeup.
+  openSession: (input) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      return {
+        instanceId: modelSelection.instanceId,
+        driver,
+        providerSessionId: input.providerSessionId,
+        providerSession: {
+          id: input.providerSessionId,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          status: "ready",
+          cwd: "/repo",
+          model: modelSelection.model,
+          capabilities: perThreadProcessCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+        events: Stream.never,
+        hasPendingBackgroundWork: Effect.succeed(true),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    }),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const providerInstance = {
   instanceId: modelSelection.instanceId,
@@ -3860,16 +3891,24 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
 
 it.layer(layerTest)("delegated tasks across a server restart", (it) => {
   it.effect.each([
-    { name: "releases", key: "", pendingBackgroundTasks: [], released: true },
+    { name: "releases", key: "", pendingBackgroundTasks: [], live: false, released: true },
     {
       name: "keeps while an unawaited background command runs",
       key: "-background",
       pendingBackgroundTasks: [{ taskId: "dev-server", kind: "command" as const }],
+      live: false,
+      released: false,
+    },
+    {
+      name: "keeps while the live session reports background work",
+      key: "-live-background",
+      pendingBackgroundTasks: [],
+      live: true,
       released: false,
     },
   ])(
     "queues a child result without creating a provider history handoff and $name its process",
-    ({ key, pendingBackgroundTasks, released }) =>
+    ({ key, pendingBackgroundTasks, live, released }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
@@ -3903,33 +3942,46 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         const providerThreadId = ProviderThreadId.make(
           `provider-thread:result-message${key}-child`,
         );
+        const providerSessionId = ProviderSessionId.make(
+          `provider-session:result-message${key}-child`,
+        );
+        if (live) {
+          yield* (yield* ProviderSessionManager.ProviderSessionManagerV2).open({
+            threadId: child.childThreadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            },
+          });
+        }
         yield* eventSink.write({
           commandId: CommandId.make(`command:result-message${key}-child-provider`),
           events: [
-            {
-              id: EventId.make(`event:result-message${key}-child-session`),
-              type: "provider-session.attached",
-              threadId: child.childThreadId,
-              occurredAt: now,
-              payload: {
-                id: ProviderSessionId.make(`provider-session:result-message${key}-child`),
-                driver,
-                providerInstanceId: modelSelection.instanceId,
-                status: "ready",
-                cwd: "/repo",
-                model: modelSelection.model,
-                capabilities: {
-                  ...CodexProviderCapabilitiesV2,
-                  sessions: {
-                    ...CodexProviderCapabilitiesV2.sessions,
-                    supportsMultipleProviderThreadsPerSession: false,
+            ...(live
+              ? []
+              : [
+                  {
+                    id: EventId.make(`event:result-message${key}-child-session`),
+                    type: "provider-session.attached" as const,
+                    threadId: child.childThreadId,
+                    occurredAt: now,
+                    payload: {
+                      id: providerSessionId,
+                      driver,
+                      providerInstanceId: modelSelection.instanceId,
+                      status: "ready" as const,
+                      cwd: "/repo",
+                      model: modelSelection.model,
+                      capabilities: perThreadProcessCapabilities,
+                      createdAt: now,
+                      updatedAt: now,
+                      lastError: null,
+                    },
                   },
-                },
-                createdAt: now,
-                updatedAt: now,
-                lastError: null,
-              },
-            },
+                ]),
             {
               id: EventId.make(`event:result-message${key}-child-provider`),
               type: "provider-thread.updated",

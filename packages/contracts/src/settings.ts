@@ -1389,11 +1389,11 @@ export const ServerSettings = Schema.Struct({
   speechModelUnloadTimeout: SpeechModelUnloadTimeout.pipe(
     Schema.withDecodingDefault(Effect.succeed("min_15")),
   ),
-  // Null keeps the built-in provider session lifetimes.
-  providerSessionIdleTimeoutMinutes: Schema.NullOr(PositiveInt).pipe(
+  // Null keeps the built-in provider session lifetimes; a mistyped hand edit reads as null.
+  providerSessionIdleTimeoutMinutes: ForwardCompatibleNullable(PositiveInt).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
-  providerSessionMaxIdlePinMinutes: Schema.NullOr(NonNegativeInt).pipe(
+  providerSessionMaxIdlePinMinutes: ForwardCompatibleNullable(NonNegativeInt).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   // Vocabulary shared by everyone who dictates in a project; it lives with the project's environment.
