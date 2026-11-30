@@ -2221,12 +2221,21 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
-          const hasPendingRuntimeWork =
-            probedRuntime.hasPendingBackgroundWork === undefined
-              ? false
-              : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
+          // A describer replaces the boolean probe, so a pinned session's logs say what pins it.
+          const describedWork =
+            probedRuntime.describePendingBackgroundWork === undefined
+              ? undefined
+              : yield* probedRuntime.describePendingBackgroundWork.pipe(
+                  Effect.catchCause(() => Effect.succeed([])),
                 );
+          const hasPendingRuntimeWork =
+            describedWork !== undefined
+              ? describedWork.length > 0
+              : probedRuntime.hasPendingBackgroundWork === undefined
+                ? false
+                : yield* probedRuntime.hasPendingBackgroundWork.pipe(
+                    Effect.catchCause(() => Effect.succeed(false)),
+                  );
           const runtimeProcessBound =
             hasPendingRuntimeWork && probedRuntime.backgroundTasksEndWithProcess === true;
           // Closing a session stops its agent scope and descendant tracker, which would kill a
@@ -2236,21 +2245,25 @@ export const layerWithOptions = (
             : yield* hasListeningAgentServerFor(entry.attachedThreadIds);
           const holdsSkillHooks =
             probedRuntime.holdsSkillHooks !== undefined && (yield* probedRuntime.holdsSkillHooks);
-          const hasPendingWork =
-            hasPendingRuntimeWork ||
-            hasListeningAgentServer ||
-            holdsSkillHooks ||
-            // Releasing the session drops its background copies, while preparing and once ready.
-            (yield* Ref.get(entry.preparingCompactions)) > 0 ||
-            (yield* Ref.get(entry.readyCompactions)).size > 0 ||
-            // Closing now would skip the archive of a child whose parent has not taken its result.
+          // Closing now would skip the archive of a child whose parent has not taken its result.
+          const awaitingDelivery =
+            !hasPendingRuntimeWork &&
             Option.isSome(
               yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
                 delegatedChildArchive(threadId).pipe(
                   Effect.map((child) => child === "awaiting_delivery"),
                 ),
               ),
-            ) ||
+            );
+          const pinnedBy = awaitingDelivery ? ["awaiting_delivery"] : describedWork;
+          const hasPendingWork =
+            hasPendingRuntimeWork ||
+            awaitingDelivery ||
+            hasListeningAgentServer ||
+            holdsSkillHooks ||
+            // Releasing the session drops its background copies, while preparing and once ready.
+            (yield* Ref.get(entry.preparingCompactions)) > 0 ||
+            (yield* Ref.get(entry.readyCompactions)).size > 0 ||
             // agy resumed in a new process tells the agent that a restart stopped its subagents.
             // Runtimes without their own idle time still close, so waiting parents free memory.
             (probedRuntime.idleTimeoutMs !== undefined &&
@@ -2288,6 +2301,7 @@ export const layerWithOptions = (
               yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
                 providerSessionId: input.providerSessionId,
                 pinnedForMs: now - pinnedSinceMs,
+                ...(pinnedBy === undefined || pinnedBy.length === 0 ? {} : { pinnedBy }),
                 ...(hasListeningAgentServer ? { listeningAgentServer: true } : {}),
                 ...(holdsSkillHooks ? { skillHooks: true } : {}),
               });
@@ -2296,6 +2310,7 @@ export const layerWithOptions = (
             yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
               providerSessionId: input.providerSessionId,
               pinnedForMs: now - pinnedSinceMs,
+              ...(pinnedBy === undefined || pinnedBy.length === 0 ? {} : { pinnedBy }),
             });
           }
           // Closing skips the threads' own idle unloads, so archive delivered children first.

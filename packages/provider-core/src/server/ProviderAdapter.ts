@@ -935,6 +935,8 @@ export interface ProviderAdapterSessionRuntime {
     accept?: (event: ProviderAdapterEvent) => boolean,
   ) => Effect.Effect<ProviderAdapterEventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  /** Names pending background work, such as "wakeup" or "task"; idle release prefers it over the boolean probe. */
+  readonly describePendingBackgroundWork?: Effect.Effect<ReadonlyArray<string>>;
   /**
    * Whether the process holds hooks of a skill, which a resume does not restore. Only the idle
    * release waits for them: they are not work, so a thread can still settle or detach.

@@ -19491,6 +19491,41 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
         );
 
+        const describePendingBackgroundWork = Effect.gen(function* () {
+          const reasons: Array<string> = [];
+          // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
+          if (scheduledWakeupsByNativeThread.size > 0) reasons.push("wakeup");
+          if (sessionCronsByNativeThread.size > 0) reasons.push("session_cron");
+          if (heldTurnNotificationsByNativeThread.size > 0) reasons.push("held_notification");
+          if (openAppToolCalls.size > 0) reasons.push("app_tool_call");
+          for (const roster of (yield* Ref.get(pendingBackgroundTasksByNativeThread)).values()) {
+            if (roster.size > 0) {
+              reasons.push("task");
+              break;
+            }
+          }
+          for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
+            if (subagent.task.status === "running") {
+              reasons.push("subagent");
+              break;
+            }
+          }
+          for (const entry of (yield* Ref.get(wakeBuffers)).values()) {
+            if (
+              entry.messages.some(
+                (message) =>
+                  message.type === "user" ||
+                  message.type === "assistant" ||
+                  message.type === "result",
+              )
+            ) {
+              reasons.push("buffered_messages");
+              break;
+            }
+          }
+          return reasons;
+        });
+
         const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CLAUDE_PROVIDER,
@@ -19512,41 +19547,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             const requested = yield* Ref.get(requestedContinuations);
             return Array.from(requested.values()).every(({ retired }) => retired !== null);
           }),
-          hasPendingBackgroundWork: Effect.gen(function* () {
-            // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
-            if (
-              scheduledWakeupsByNativeThread.size > 0 ||
-              sessionCronsByNativeThread.size > 0 ||
-              heldTurnNotificationsByNativeThread.size > 0 ||
-              openAppToolCalls.size > 0
-            ) {
-              return true;
-            }
-            for (const roster of (yield* Ref.get(pendingBackgroundTasksByNativeThread)).values()) {
-              if (roster.size > 0) {
-                return true;
-              }
-            }
-            for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
-              if (subagent.task.status === "running") {
-                return true;
-              }
-            }
-            const buffers = yield* Ref.get(wakeBuffers);
-            for (const entry of buffers.values()) {
-              if (
-                entry.messages.some(
-                  (message) =>
-                    message.type === "user" ||
-                    message.type === "assistant" ||
-                    message.type === "result",
-                )
-              ) {
-                return true;
-              }
-            }
-            return false;
-          }),
+          hasPendingBackgroundWork: Effect.map(
+            describePendingBackgroundWork,
+            (reasons) => reasons.length > 0,
+          ),
+          describePendingBackgroundWork,
           holdsSkillHooks: Ref.get(queryContext).pipe(
             Effect.map((live) => live !== null && !hasClaudeQueryEnded(live) && live.hasSkillHooks),
           ),
