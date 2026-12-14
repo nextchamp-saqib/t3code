@@ -202,10 +202,26 @@ describe("idleCompactionWindow", () => {
     const settled = records({ cacheExpiresInMs: 60 * MINUTE_MS });
     settled.thread = { ...settled.thread, settledOverride: "settled", settledAt: at() };
     expect(idleCompactionWindow(settled, NOW_MS)).toBeNull();
-    // Snoozing does not lift the other skips.
-    const snoozedSmall = records({ cacheExpiresInMs: 60 * MINUTE_MS, usedTokens: 199_999 });
+    // A snoozed thread compacts from 100K; every other thread still waits for 200K.
+    const midSized = { cacheExpiresInMs: 60 * MINUTE_MS, usedTokens: 150_000 };
+    expect(idleCompactionWindow(records(midSized), NOW_MS)).toBeNull();
+    const snoozedMid = records(midSized);
+    snoozedMid.thread = { ...snoozedMid.thread, snoozedUntil: at(60 * MINUTE_MS) };
+    expect(idleCompactionWindow(snoozedMid, NOW_MS)?.runId).toBe(runId);
+    const wokeMid = records(midSized);
+    wokeMid.thread = { ...wokeMid.thread, snoozedUntil: at(-MINUTE_MS) };
+    expect(idleCompactionWindow(wokeMid, NOW_MS)).toBeNull();
+    const snoozedSmall = records({ cacheExpiresInMs: 60 * MINUTE_MS, usedTokens: 99_999 });
     snoozedSmall.thread = { ...snoozedSmall.thread, snoozedUntil: at(60 * MINUTE_MS) };
     expect(idleCompactionWindow(snoozedSmall, NOW_MS)).toBeNull();
+    const snoozedSettled = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+    snoozedSettled.thread = {
+      ...snoozedSettled.thread,
+      snoozedUntil: at(60 * MINUTE_MS),
+      settledOverride: "settled",
+      settledAt: at(),
+    };
+    expect(idleCompactionWindow(snoozedSettled, NOW_MS)).toBeNull();
   });
 
   it("still compacts while a delegated child thread runs on its own", () => {
