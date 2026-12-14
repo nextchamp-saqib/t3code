@@ -192,6 +192,22 @@ describe("idleCompactionWindow", () => {
     expect(idleCompactionWindow(sideChat, NOW_MS)).toBeNull();
   });
 
+  it("compacts snoozed threads but never settled ones", () => {
+    const snoozed = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+    snoozed.thread = { ...snoozed.thread, snoozedUntil: at(3 * 60 * MINUTE_MS), snoozedAt: at() };
+    expect(idleCompactionWindow(snoozed, NOW_MS)?.runId).toBe(runId);
+    const woke = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+    woke.thread = { ...woke.thread, snoozedUntil: at(-MINUTE_MS), snoozedAt: at(-2 * MINUTE_MS) };
+    expect(idleCompactionWindow(woke, NOW_MS)?.runId).toBe(runId);
+    const settled = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+    settled.thread = { ...settled.thread, settledOverride: "settled", settledAt: at() };
+    expect(idleCompactionWindow(settled, NOW_MS)).toBeNull();
+    // Snoozing does not lift the other skips.
+    const snoozedSmall = records({ cacheExpiresInMs: 60 * MINUTE_MS, usedTokens: 199_999 });
+    snoozedSmall.thread = { ...snoozedSmall.thread, snoozedUntil: at(60 * MINUTE_MS) };
+    expect(idleCompactionWindow(snoozedSmall, NOW_MS)).toBeNull();
+  });
+
   it("still compacts while a delegated child thread runs on its own", () => {
     const delegating = records({ cacheExpiresInMs: 60 * MINUTE_MS });
     delegating.turnItems = [

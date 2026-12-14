@@ -51,6 +51,7 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { threadShellFromProjection } from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
@@ -916,6 +917,93 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         projection.messages.some((message) => message.id === compactionId),
         compacts,
       );
+    }),
+  );
+
+  it.effect("compacts a snoozed thread without waking it or marking it unread", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:idle-compaction-snoozed");
+      const runId = RunId.make("run:idle-compaction-snoozed");
+      const taskId = NodeId.make("node:idle-compaction-snoozed-task");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make("project:idle-compaction-snoozed"),
+        runId,
+        rootNodeId: NodeId.make("node:idle-compaction-snoozed-root"),
+        taskId,
+        deliveryState: "delivered",
+        completionWake: "always",
+        parentRunStatus: "completed",
+        now,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("command:idle-compaction-snoozed:snooze"),
+        threadId,
+        snoozedUntil: DateTime.formatIso(DateTime.add(now, { hours: 3 })),
+      });
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const shellBefore = threadShellFromProjection(before);
+
+      const compactionId = MessageId.make(`idle-compact:${threadId}:${runId}`);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`server:idle-compact:${threadId}:${runId}`),
+        threadId,
+        messageId: compactionId,
+        text: "/compact",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        idleCompaction: "beforeCacheExpires",
+        dispatchMode: { type: "start_immediately" },
+      });
+      const dispatched = yield* orchestrator.getThreadProjection(threadId);
+      const compactionRun = dispatched.runs.find((run) => run.userMessageId === compactionId);
+      assert.isDefined(compactionRun);
+      yield* eventSink.write({
+        commandId: CommandId.make("command:idle-compaction-snoozed:complete"),
+        events: [
+          {
+            id: EventId.make("event:idle-compaction-snoozed:complete"),
+            type: "run.updated",
+            threadId,
+            runId: compactionRun.id,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: DateTime.add(now, { minutes: 58 }),
+            payload: {
+              ...compactionRun,
+              status: "completed",
+              startedAt: compactionRun.startedAt ?? DateTime.add(now, { minutes: 58 }),
+              completedAt: DateTime.add(now, { minutes: 58 }),
+            },
+          },
+        ],
+      });
+
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const shellAfter = threadShellFromProjection(after);
+      assert.equal(after.runs.find((run) => run.id === compactionRun.id)?.status, "completed");
+      for (const key of ["snoozedUntil", "snoozedAt", "lastVisitedAt"] as const) {
+        assert.deepEqual(after.thread[key], before.thread[key], key);
+      }
+      for (const key of [
+        "snoozedUntil",
+        "snoozedAt",
+        "lastVisitedAt",
+        "latestRunId",
+        "latestRunRequestedAt",
+        "latestRunCompletedAt",
+        "status",
+        "activeRunId",
+        "latestUserMessageAt",
+        "latestUserAuthoredMessageAt",
+      ] as const) {
+        assert.deepEqual(shellAfter[key], shellBefore[key], key);
+      }
     }),
   );
 
