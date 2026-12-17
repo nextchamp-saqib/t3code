@@ -39,8 +39,8 @@ export function claudeResumeCompactionAge(questionAnswer: {
 }
 
 /**
- * Context size below which T3 does not suggest or run a Claude compaction:
- * the stale-thread Compact chip and idle compaction (snoozed threads use 100K,
- * see IdleCompaction.ts). Matches Claude Code's idleCompaction default of 200K.
+ * Context size below which T3 does not suggest compacting a stale Claude thread
+ * on return. Matches Claude Code's idleCompaction default of 200K. Compaction
+ * before the cache expires has its own, lower floor in IdleCompaction.ts.
  */
 export const COMPACTION_SUGGESTION_MIN_TOKENS = 200_000;
