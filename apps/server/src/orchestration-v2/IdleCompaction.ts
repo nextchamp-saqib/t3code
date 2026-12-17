@@ -2,8 +2,9 @@ import { isListedThreadLineage, type OrchestrationV2ThreadProjection } from "@t3
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 // The floor of Claude Code's own idleCompaction setting; /compact itself has none. Lower than
-// COMPACTION_SUGGESTION_MIN_TOKENS because most cold re-reads are of 100-200K threads. Below 100K
-// a re-read is cheap, so compacting mostly loses context for little saving.
+// COMPACTION_SUGGESTION_MIN_TOKENS because, with that floor, the cold re-reads left were all of
+// 100-200K threads. Below 100K a re-read is cheap, so compacting mostly loses context for little
+// saving.
 const MIN_CONTEXT_TOKENS = 100_000;
 // Start this long before the cache expires: enough for the session to resume
 // and send the compaction while the cache is still warm.
