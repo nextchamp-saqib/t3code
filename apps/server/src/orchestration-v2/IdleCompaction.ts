@@ -10,15 +10,15 @@ import {
 } from "@t3tools/shared/claudeCompaction";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
-import * as DateTime from "effect/DateTime";
 
 import { isActiveRun } from "./CommandPolicy.ts";
 import { runOutcome } from "./RestartBackgroundNote.ts";
 
-// Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
-// that a cold re-read is cheap, so compacting mostly loses context for little
+// The floor of Claude Code's own idleCompaction setting; /compact itself has none. Lower than
+// COMPACTION_SUGGESTION_MIN_TOKENS because, with that floor, the cold re-reads left were all of
+// 100-200K threads. Below 100K a re-read is cheap, so compacting mostly loses context for little
 // saving.
-const MIN_CONTEXT_TOKENS = COMPACTION_SUGGESTION_MIN_TOKENS;
+const MIN_CONTEXT_TOKENS = 100_000;
 // Start this long before the cache expires: enough for the session to resume
 // and send the compaction while the cache is still warm.
 const LEAD_MS = 2 * 60_000;
@@ -102,8 +102,8 @@ export function idleCompactionWindow(
 } | null {
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
   if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
-  if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
-    return null;
+  // Snoozed threads compact too: the shell hides a successful compaction run, so it neither wakes
+  // the thread nor marks it unread, and its next wake reads a summary instead of the full context.
   if (!isListedThreadLineage(thread.lineage)) return null;
   // A removed or steered queued message leaves a cancelled run that never started.
   const latestRun = runs
@@ -206,7 +206,7 @@ export function isStaleReturnCompaction(
       undefined,
     );
   if (usage === undefined) return false;
-  if (usage.usedTokens < MIN_CONTEXT_TOKENS) return true;
+  if (usage.usedTokens < COMPACTION_SUGGESTION_MIN_TOKENS) return true;
   const availableAt = resumeCompactionAvailableAtMs({ provider: "claudeAgent", ...usage });
   return availableAt !== null && nowMs < availableAt;
 }

@@ -370,7 +370,7 @@ function makeIdleCompactionRuntime(input: {
 describe("idleCompactionWindow", () => {
   it("skips small contexts, unknown expiry, other providers, switched threads or models, compactions, and side chats", () => {
     const cache = { cacheExpiresInMs: 60 * MINUTE_MS };
-    expect(idleCompactionWindow(records({ ...cache, usedTokens: 199_999 }), NOW_MS)).toBeNull();
+    expect(idleCompactionWindow(records({ ...cache, usedTokens: 99_999 }), NOW_MS)).toBeNull();
     expect(idleCompactionWindow(records(), NOW_MS)).toBeNull();
     const codex = records(cache);
     codex.providerThreads = [
@@ -416,6 +416,29 @@ describe("idleCompactionWindow", () => {
     };
     expect(idleCompactionWindow(sideChat, NOW_MS)).toBeNull();
   });
+
+  it("compacts snoozed threads but never settled ones", () => {
+    const snoozed = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+    snoozed.thread = { ...snoozed.thread, snoozedUntil: at(3 * 60 * MINUTE_MS), snoozedAt: at() };
+    expect(idleCompactionWindow(snoozed, NOW_MS)?.runId).toBe(runId);
+    // Snoozing does not lift the other skips.
+    snoozed.thread = { ...snoozed.thread, settledOverride: "settled", settledAt: at() };
+    expect(idleCompactionWindow(snoozed, NOW_MS)).toBeNull();
+  });
+
+  it.each([
+    { usedTokens: 100_000, snoozed: false, compacts: true },
+    { usedTokens: 99_999, snoozed: false, compacts: false },
+    { usedTokens: 100_000, snoozed: true, compacts: true },
+    { usedTokens: 99_999, snoozed: true, compacts: false },
+  ])(
+    "compacts from 100K tokens, snoozed or not: $usedTokens/$snoozed",
+    ({ usedTokens, snoozed, compacts }) => {
+      const idle = records({ cacheExpiresInMs: 60 * MINUTE_MS, usedTokens });
+      if (snoozed) idle.thread = { ...idle.thread, snoozedUntil: at(60 * MINUTE_MS) };
+      expect(idleCompactionWindow(idle, NOW_MS)?.runId).toBe(compacts ? runId : undefined);
+    },
+  );
 });
 
 describe("IdleCompactionService", () => {
@@ -964,15 +987,18 @@ describe("IdleCompactionService", () => {
           dispatchMode: { type: "start_immediately" },
         });
         const after = yield* projections.getThreadProjection(threadId);
+        if (test.command?.type === "thread.snooze") {
+          expect(after.runs).toHaveLength(data.runs.length + 1);
+          expect(after.thread.snoozedUntil).not.toBeNull();
+          return;
+        }
         if (test.command?.type === "thread.unsettle") {
           expect(after.runs).toHaveLength(data.runs.length + 1);
           expect(after.thread.settledOverride).toBe("active");
           return;
         }
         expect(after.runs.map((run) => run.id)).toEqual(data.runs.map((run) => run.id));
-        if (test.command?.type === "thread.snooze") {
-          expect(after.thread.snoozedUntil).not.toBeNull();
-        } else if (test.command?.type === "thread.settle") {
+        if (test.command?.type === "thread.settle") {
           expect(after.thread.settledOverride).toBe("settled");
         }
       }).pipe(Effect.provide(runtimeLayer));
