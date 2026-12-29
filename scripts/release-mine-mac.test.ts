@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Drives the real shell scripts against stub macOS tools.
+// oxlint-disable effecttsgo/node-builtin-import -- Drives the real shell scripts against stub macOS tools.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";

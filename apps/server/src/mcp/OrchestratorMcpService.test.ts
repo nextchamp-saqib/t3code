@@ -40,6 +40,7 @@ import {
   OrchestratorMcpTarget,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpThreadListResult,
+  type OrchestratorMcpDelegateTaskInput,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -3114,6 +3115,195 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       );
     }),
   );
+
+  describe("worktree delegation", () => {
+    const otherProjectId = ProjectId.make("project:mcp-providers-other");
+    const task = makeSubagent({
+      id: taskId,
+      threadId: parentThreadId,
+      runId: parentRunId,
+      parentNodeId,
+      providerInstanceId: codexInstanceId,
+      childThreadId,
+      prompt: "Build the ticket.",
+      model: "gpt-5.4",
+      status: "running",
+    });
+
+    const delegate = (input: Omit<OrchestratorMcpDelegateTaskInput, "task">) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const checkedBases = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        let delegated = false;
+        const result = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.flatMap((service) =>
+            service.delegateTask(scope, { task: "Build the ticket.", mode: "async", ...input }),
+          ),
+          Effect.provide(
+            layerOrchestratorMcp({
+              providers: [
+                providerSnapshot({
+                  instanceId: codexInstanceId,
+                  driver: ProviderDriverKind.make("codex"),
+                  model: "gpt-5.4",
+                }),
+              ],
+              adapterInstanceIds: [codexInstanceId],
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  hasReceipt: () => Effect.succeed(false),
+                  getThreadRecords: (threadId) => {
+                    const parent = parentProjection(delegated ? [task] : []);
+                    return Effect.succeed(
+                      threadId === parentThreadId
+                        ? {
+                            ...parent,
+                            thread: { ...parent.thread, worktreePath: null, branch: null },
+                          }
+                        : childProjection,
+                    );
+                  },
+                  isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                  assertProviderInstanceEnabled: () => Effect.void,
+                  dispatch: (command) =>
+                    Ref.update(dispatched, (commands) => [...commands, command]).pipe(
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          delegated = true;
+                        }),
+                      ),
+                      Effect.as({ sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] }),
+                    ),
+                }),
+              wrapProjects: (real) =>
+                ProjectService.ProjectService.of({
+                  ...real,
+                  getById: (id) =>
+                    Effect.succeedSome({
+                      id,
+                      title: id === projectId ? "Parent" : "Other",
+                      workspaceRoot: id === projectId ? "/repo" : "/other-repo",
+                    } as never),
+                }),
+              wrapThreadLaunch: (real) =>
+                ThreadLaunchService.ThreadLaunchService.of({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  childWorktreeRepositories: () => Effect.undefined,
+                  checkWorktreeBase: (request) =>
+                    Ref.update(checkedBases, (requests) => [...requests, request]).pipe(
+                      Effect.andThen(
+                        request.workspaceStrategy.type === "worktree" &&
+                          request.workspaceStrategy.baseRef === "missing"
+                          ? Effect.fail(
+                              new ThreadLaunchService.ThreadLaunchBaseRefError({
+                                projectId: request.projectId,
+                                projectTitle: "Other",
+                                workspaceRoot: "/other-repo",
+                                baseRef: "missing",
+                              }),
+                            )
+                          : Effect.void,
+                      ),
+                    ),
+                }),
+              wrapGit: (real) => ({
+                ...real,
+                resolveCommit: () => Effect.succeed({ commitSha: "parent-sha" }),
+              }),
+            }),
+          ),
+          Effect.result,
+        );
+        return {
+          result,
+          commands: yield* Ref.get(dispatched),
+          checkedBases: yield* Ref.get(checkedBases),
+        };
+      });
+
+    it.effect("starts the child in another project at the base ref", () =>
+      Effect.gen(function* () {
+        const { result, commands, checkedBases } = yield* delegate({
+          isolation: "worktree",
+          projectId: otherProjectId,
+          baseRef: "mine",
+          startFromOrigin: true,
+          clientRequestId: "delegate-other-project-1",
+        });
+        assert.isTrue(result._tag === "Success");
+        const workspaceStrategy = {
+          type: "worktree",
+          baseRef: "mine",
+          startFromOrigin: true,
+        } as const;
+        assert.deepEqual(checkedBases, [{ projectId: otherProjectId, workspaceStrategy }]);
+        assert.lengthOf(commands, 1);
+        assert.deepInclude(commands[0], { projectId: otherProjectId, workspaceStrategy });
+      }),
+    );
+
+    it.effect("keeps the parent's project and commit when neither is named", () =>
+      Effect.gen(function* () {
+        const { result, commands, checkedBases } = yield* delegate({
+          isolation: "worktree",
+          clientRequestId: "delegate-parent-project-1",
+        });
+        assert.isTrue(result._tag === "Success");
+        assert.deepEqual(checkedBases, []);
+        assert.lengthOf(commands, 1);
+        assert.notProperty(commands[0], "projectId");
+        assert.deepInclude(commands[0], {
+          workspaceStrategy: { type: "worktree", baseRef: "parent-sha", startFromOrigin: false },
+        });
+      }),
+    );
+
+    it.effect.each([
+      {
+        name: "a project without isolation worktree",
+        input: { projectId: otherProjectId, baseRef: "mine" },
+        message: 'need isolation "worktree"',
+      },
+      {
+        name: "startFromOrigin without a base ref",
+        input: { isolation: "worktree" as const, startFromOrigin: true },
+        message: "startFromOrigin needs baseRef",
+      },
+      {
+        name: "another project without a base ref",
+        input: { isolation: "worktree" as const, projectId: otherProjectId },
+        message: "Pass baseRef",
+      },
+      {
+        name: "a base ref the project cannot resolve",
+        input: { isolation: "worktree" as const, projectId: otherProjectId, baseRef: "missing" },
+        message: "No task was started.",
+      },
+      {
+        name: "a local base ref for a linked environment",
+        input: {
+          projectId: otherProjectId,
+          baseRef: "mine",
+          target: { environmentId: EnvironmentId.make("environment:mcp-linked") },
+        },
+        message: "pass target.projectId",
+      },
+    ])("refuses $name", ({ name, input, message }) =>
+      Effect.gen(function* () {
+        const { result, commands } = yield* delegate({
+          ...input,
+          clientRequestId: `refuse ${name}`,
+        });
+        const failure = result._tag === "Failure" ? result.failure : undefined;
+        assert.ok(failure?._tag === "OrchestratorMcpFailure");
+        assert.equal(failure.code, "invalid_request");
+        assert.include(failure.message, message);
+        assert.lengthOf(commands, 0);
+      }),
+    );
+  });
 
   it.effect.each(["async", "wait"] as const)(
     "prepares a delegated child whose %s caller goes away after its run commits",

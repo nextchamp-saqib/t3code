@@ -2362,6 +2362,7 @@ it.effect("ProviderSessionManagerV2 logs what pins an idle session", () =>
           maxIdlePinMs: 3 * 60_000,
           hasPendingBackgroundWork: Effect.succeed(false),
           describePendingBackgroundWork: Effect.succeed(["wakeup", "task"]),
+          backgroundTasksEndWithProcess: false,
         }),
       ),
     );
